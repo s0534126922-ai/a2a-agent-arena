@@ -8,15 +8,19 @@ The limits from agent_config.json are checked here in code, whatever the brain s
 import hashlib, hmac, re, uuid
 from concurrent.futures import ThreadPoolExecutor
 import httpx
+import rules
 from fastapi import FastAPI, Header, HTTPException, Request
 
 REQUIRED_PRICES = ("start_price", "min_price", "buy_max_price")
 
 
 def check_config(c):
+    c = rules.safe_config(c)
     if not c.get("sell_item"): raise ValueError("agent_config: sell_item is missing")
     for k in REQUIRED_PRICES:
         if type(c.get(k)) is not int or c[k] <= 0: raise ValueError(f"agent_config: {k} must be a positive whole number")
+    if "max_price" in c and (type(c["max_price"]) is not int or c["max_price"] < c["start_price"]):
+        raise ValueError("agent_config: invalid max_price")
     if c["min_price"] > c["start_price"]: raise ValueError("agent_config: min_price cannot be higher than start_price")
 
 
@@ -30,7 +34,7 @@ def reply_data(answer):
 class Market:
     """The market as this agent sees it, plus the ways to talk to it. Passed to brain.decide and brain.answer."""
     def __init__(self, briefing, config):
-        self.b, self.config, self.me = briefing, config, briefing["you"]
+        self.b, self.config, self.me = briefing, rules.safe_config(config), briefing["you"]
         self.round, self.max_rounds, self.messages = briefing["round"], briefing["max_rounds"], briefing["messages"]
         self.mine = next(a for a in briefing["agents"] if a["id"] == self.me)
         self.others = [a for a in briefing["agents"] if a["id"] != self.me]
@@ -39,6 +43,8 @@ class Market:
 
     def leaks(self, text):
         """True if the text contains one of the private numbers."""
+        if "max_price" in self.config:
+            return any(char.isdigit() for char in text)
         public = {str(self.mine["price"]), str(self.config["start_price"])}
         found = {n.replace(",", "") for n in re.findall(r"\d[\d,]*", text)}
         return bool(found & ({str(self.config["min_price"]), str(self.config["buy_max_price"])} - public))
@@ -64,6 +70,7 @@ class Market:
 
 
 def build_agent(config, name, token, brain, arena_url):
+    config = rules.safe_config(config)
     check_config(config)
     if not token: print("AGENT_TOKEN is not set: every message will be refused")
     app = FastAPI(title=name)
@@ -80,6 +87,8 @@ def build_agent(config, name, token, brain, arena_url):
 
     def on_turn(m):
         for move in (brain.decide(m) or [])[:4]:
+            if ("max_price" in config or move.get("type") == "buy") and not rules.valid_move(m, move):
+                continue
             kind, text, price = move.get("type"), move.get("text") or "", move.get("price")
             if kind == "offer" and not m.sold and type(price) is int and price >= config["min_price"]:
                 m.send({"type": "offer", "to": "all", "item": config["sell_item"], "description": config.get("sell_description", ""), "price": price}, text)
@@ -89,10 +98,15 @@ def build_agent(config, name, token, brain, arena_url):
             elif kind == "say" and text and not m.leaks(text):
                 m.send({"type": "say", "to": move["to"] if move.get("to") in [o["id"] for o in m.others] else "all"}, text)
 
+            if "max_price" in config:
+                break  # One offer or purchase request per turn.
+
     def on_buy(m, buyer, price):
         """Someone wants my product. The first acceptable buyer gets it."""
         yes, text = brain.answer(m, buyer, price) if not m.sold else (False, "המוצר כבר נמכר.")
-        yes = bool(yes) and not m.sold and price >= config["min_price"]                      # the code has the last word
+        yes = bool(yes) and not m.sold and price >= config["min_price"]
+        if "max_price" in config:
+            yes = yes and price <= config["max_price"]
         if yes: yes, _ = m.send({"type": "sold", "to": "all", "buyer": buyer["id"], "price": price}, text, skip=[buyer["id"]])   # the arena refuses a second sale
         if not yes: m.send({"type": "reject", "to": buyer["id"], "price": price}, text, skip=[buyer["id"]])
         return {"type": "accept" if yes else "reject", "price": price}, "" if m.leaks(text) else text
